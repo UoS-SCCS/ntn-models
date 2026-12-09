@@ -43,7 +43,7 @@ tamarin-prover interactive .
 
 If Tamarin reports a locale error, set `LANG=C.UTF-8` (the script does this).
 
-## 2. What the models are, and what they are not
+## 2. What the models are
 
 The models are **architecture-level**. Each abstracts the AKA exchange to its
 interface (a challenge that authenticates the network, a response that
