@@ -1,0 +1,15 @@
+summary of summaries:
+
+analyzed: A_ground_aka.spthy
+
+  processing time: 0.67s
+  
+  sanity_full_run (exists-trace): verified (8 steps)
+  secrecy_kasme (all-traces): verified (5 steps)
+  secrecy_kasme_ue (all-traces): verified (4 steps)
+  agreement_ue_to_net (all-traces): verified (13 steps)
+  agreement_net_to_ue (all-traces): verified (13 steps)
+  imsi_confidentiality (all-traces): falsified - found trace (4 steps)
+  reject_authenticity (all-traces): falsified - found trace (3 steps)
+
+==============================================================================

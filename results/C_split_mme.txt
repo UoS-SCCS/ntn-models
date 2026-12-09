@@ -1,0 +1,20 @@
+summary of summaries:
+
+analyzed: C_split_mme.spthy
+
+  processing time: 2.32s
+  
+  sanity_full_run (exists-trace): verified (8 steps)
+  secrecy_nas_keys (all-traces): verified (19 steps)
+  agreement_ue_to_nt (all-traces): verified (21 steps)
+  agreement_nt_to_ue (all-traces): verified (18 steps)
+  kasme_isolation (all-traces): verified (5 steps)
+  cross_sat_isolation (all-traces): verified (19 steps)
+  sat_session_secrecy (all-traces): falsified - found trace (7 steps)
+  early_commit_agreement (all-traces): falsified - found trace (7 steps)
+  mismatch_never_completes (all-traces): verified (17 steps)
+  early_commit_keys_secret (all-traces): verified (12 steps)
+  av_burn_possible (exists-trace): verified (8 steps)
+  imsi_confidentiality (all-traces): falsified - found trace (4 steps)
+
+==============================================================================

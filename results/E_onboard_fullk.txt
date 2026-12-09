@@ -1,0 +1,17 @@
+summary of summaries:
+
+analyzed: E_onboard_fullk.spthy
+
+  processing time: 1.09s
+  
+  sanity_full_run (exists-trace): verified (8 steps)
+  session_key_secrecy_no_compromise (all-traces): verified (6 steps)
+  session_key_secrecy (all-traces): falsified - found trace (11 steps)
+  agreement_ue_to_net (all-traces): verified (15 steps)
+  agreement_net_to_ue (all-traces): verified (14 steps)
+  ltk_secrecy_under_compromise (all-traces): falsified - found trace (3 steps)
+  cross_sat_secrecy_under_compromise (all-traces): falsified - found trace (11 steps)
+  res_time_agreement (all-traces): verified (7 steps)
+  imsi_confidentiality (all-traces): falsified - found trace (4 steps)
+
+==============================================================================

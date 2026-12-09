@@ -1,0 +1,220 @@
+/*
+ * C_split_mme_satbind.spthy
+ * ---------------------------------------------------------------------------
+ * VARIANT of Scenario C (revision: shepherd item 2). Same flow as
+ * C_split_mme.spthy with ONE addition: the ground MME-T accompanies the
+ * authentication vector with
+ *
+ *        sattag = mac(KASME, <'sat', SAT_id>)
+ *
+ * which the MME-NT forwards with the challenge and the UE checks before it
+ * derives KASME* = KDF(KASME, SAT_id). This authenticates the satellite
+ * identity that enters the key derivation.
+ *
+ * Purpose: to show that the second half of our recommendation ("authenticate
+ * the satellite-identity binding") is sufficient ON ITS OWN to make the
+ * RES-time (pre-NAS-SMC) commitment sound, without waiting for the NAS
+ * Security Mode Complete round trip. The tag is an illustration of
+ * sufficiency, not a 3GPP solution.
+ *
+ * Results (differences to C_split_mme.spthy marked *):
+ *   sanity_full_run          : verified
+ *   secrecy_nas_keys         : verified
+ *   agreement_ue_to_nt       : verified
+ *   agreement_nt_to_ue       : verified
+ *   kasme_isolation          : verified  (the tag does not reveal KASME)
+ *   cross_sat_isolation      : verified
+ *   sat_session_secrecy      : FALSIFIED (captured satellite; as before)
+ * * early_commit_agreement   : verified  (was FALSIFIED)
+ *   mismatch_never_completes : verified
+ *   early_commit_keys_secret : verified
+ * * no_av_burn               : verified  (av_burn_possible held before)
+ *   imsi_confidentiality     : FALSIFIED (identifier sent in clear)
+ */
+
+theory C_split_mme_satbind
+begin
+
+functions: kdf/2, mac/2, f2/2
+
+/* ---------- provisioning ---------- */
+
+rule Register_UE:
+  [ Fr(~k), Fr(~imsi) ]
+  --[ OnlyOnceUE($UE) ]->
+  [ !Ltk($UE, ~imsi, ~k), !HSS($HN, ~imsi, ~k) ]
+
+restriction OnlyOnceUE:
+  "All x #i #j. OnlyOnceUE(x)@i & OnlyOnceUE(x)@j ==> #i = #j"
+
+/* ---------- ground: AKA + KASME* derivation (feeder-link phase) ---------- */
+
+// UE attach forwarded to ground (pass 1); MME-T obtains AV, derives KASME and
+// the satellite-bound KASME* for serving satellite $SAT, and provisions MME-NT.
+// MME-T <-> MME-NT feeder link protected by NDS/IP: secure channel fact SChan.
+rule MMET_Provision:
+  let kasme  = kdf(k, ~rand)
+      kasmes = kdf(kasme, $SAT)
+  in
+  [ In(<'attach', imsi>), !HSS($HN, imsi, k), Fr(~rand) ]
+  --[ Provisioned($HN, $SAT, imsi, kasmes) ]->
+  // NEW: sattag authenticates the binding (RAND, SAT) towards the UE. It is
+  // keyed with the ground anchor KASME, which the UE can derive and the
+  // MME-NT never learns, so key isolation is unaffected.
+  [ SChan($HN, $SAT, <imsi, ~rand, mac(k, ~rand), f2(k, ~rand), kasmes,
+                      mac(kasme, <'sat', $SAT>)>)
+  , !MMET_St($HN, imsi, k, ~rand, kasme) ]
+
+// MME-NT on board receives the AV + KASME* (satellite-side of secure channel)
+rule MMENT_Recv:
+  [ SChan($HN, $SAT, <imsi, rand, autn, xres, kasmes, sattag>) ]
+  -->
+  [ !MMENT_St($SAT, imsi, rand, autn, xres, kasmes, sattag) ]
+
+// satellite compromise (physical capture etc.): the full on-board state for
+// this UE leaks -- the stored AV, including XRES, and the anchor KASME*
+rule Reveal_Sat:
+  [ !MMENT_St($SAT, imsi, rand, autn, xres, kasmes, sattag) ]
+  --[ RevealSat($SAT) ]->
+  [ Out(<rand, autn, xres, kasmes, sattag>) ]
+
+/* ---------- service-link phase: AKA + NAS SMC terminated on board ---------- */
+
+rule UE_Attach:
+  [ !Ltk($UE, ~imsi, ~k) ]
+  --[ UEAttach($UE, ~imsi) ]->
+  [ Out(<'attach', ~imsi>), UE_St1($UE, ~imsi, ~k) ]
+
+// MME-NT challenges the UE, announcing its satellite identity
+rule MMENT_Chal:
+  [ !MMENT_St($SAT, imsi, rand, autn, xres, kasmes, sattag) ]
+  -->
+  [ Out(<'authreq', $SAT, rand, autn, sattag>) ]
+
+rule UE_AuthResp:
+  let autn   = mac(~k, rand)
+      kasme  = kdf(~k, rand)
+      kasmes = kdf(kasme, sat)
+      sattag = mac(kasme, <'sat', sat>)   // NEW: UE checks the binding
+  in
+  [ UE_St1($UE, ~imsi, ~k), In(<'authreq', sat, rand, autn, sattag>) ]
+  --[ FreshChal($UE, rand)
+    , UEDerived($UE, rand, kasmes)
+    , Running($UE, 'nt', kasmes) ]->
+  [ Out(<'authresp', f2(~k, rand)>), UE_St2($UE, ~imsi, kasmes, sat) ]
+
+// RES verification: the authentication procedure completes at the network
+// and a PARTIAL native security context exists on board (CommitEarly). With
+// the satellite identity authenticated by sattag, the UE holds the same
+// KASME* at this point, so relying on the partial context is sound here.
+rule MMENT_Verify:
+  [ !MMENT_St($SAT, imsi, rand, autn, xres, kasmes, sattag), In(<'authresp', xres>) ]
+  --[ NTAccept($SAT, imsi, kasmes)
+    , NTAccepted($SAT, rand, kasmes)
+    , OnceNT($SAT, rand)
+    , CommitEarly($SAT, 'nt', kasmes)
+    , Running($SAT, 'ue', kasmes) ]->
+  [ Out(<'smc', mac(kasmes, 'smc')>), MMENT_St2($SAT, imsi, kasmes) ]
+
+rule UE_SMC:
+  [ UE_St2($UE, ~imsi, kasmes, sat), In(<'smc', m>) ]
+  --[ Eq(m, mac(kasmes, 'smc'))
+    , UEDone($UE, ~imsi, kasmes)
+    , SecretUE(sat, kasmes)
+    , Running($UE, 'nt', kasmes)
+    , Commit($UE, 'ue', kasmes) ]->
+  [ Out(<'smcc', mac(kasmes, 'smcc')>) ]
+
+// NAS Security Mode Complete: only now does the MME-NT commit (Sol #36 st.12)
+rule MMENT_Done:
+  [ MMENT_St2($SAT, imsi, kasmes), In(<'smcc', m>) ]
+  --[ Eq(m, mac(kasmes, 'smcc'))
+    , SecretNT($SAT, kasmes)
+    , Commit($SAT, 'nt', kasmes) ]->
+  [ ]
+
+restriction Eq: "All a b #i. Eq(a,b)@i ==> a = b"
+
+restriction SQN_freshness:
+  "All u r #i #j. FreshChal(u,r)@i & FreshChal(u,r)@j ==> #i = #j"
+
+// MME-NT processes each AV once (standard AV single-use)
+restriction AV_single_use:
+  "All s r #i #j. OnceNT(s,r)@i & OnceNT(s,r)@j ==> #i = #j"
+
+/* ---------- lemmas ---------- */
+
+lemma sanity_full_run: exists-trace
+  "Ex ue imsi k #i. UEDone(ue, imsi, k)@i & not (Ex s #j. RevealSat(s)@j)"
+
+// NAS keys on an uncompromised satellite stay secret
+lemma secrecy_nas_keys:
+  "All s k #i. SecretNT(s, k)@i & not (Ex #r. RevealSat(s)@r)
+    ==> not (Ex #j. K(k)@j)"
+
+lemma agreement_ue_to_nt:
+  "All a k #i. Commit(a, 'nt', k)@i & not (Ex s #r. RevealSat(s)@r)
+    ==> (Ex b #j. Running(b, 'nt', k)@j & #j < #i
+         & not (Ex a2 #i2. Commit(a2, 'nt', k)@i2 & not (#i2 = #i)))"
+
+lemma agreement_nt_to_ue:
+  "All a k #i. Commit(a, 'ue', k)@i & not (Ex s #r. RevealSat(s)@r)
+    ==> (Ex b #j. Running(b, 'ue', k)@j & #j < #i
+         & not (Ex a2 #i2. Commit(a2, 'ue', k)@i2 & not (#i2 = #i)))"
+
+// Key isolation (Sol #36/#37 design goal): revealing a satellite's KASME*
+// does not expose the ground anchor KASME
+lemma kasme_isolation:
+  "All hn sat imsi ks #i.
+     Provisioned(hn, sat, imsi, ks)@i
+     ==> not (Ex k rand #j. K(kdf(k, rand))@j
+              & ks = kdf(kdf(k, rand), sat)
+              & (Ex ue #a. UEAttach(ue, imsi)@a))"
+
+// Compromise of satellite s1 does not expose KASME* held by satellite s2
+lemma cross_sat_isolation:
+  "All s2 k #i. SecretNT(s2, k)@i
+     & (All s #r. RevealSat(s)@r ==> not (s = s2))
+    ==> not (Ex #j. K(k)@j)"
+
+// Sessions terminated on a compromised satellite ARE exposed (expected damage)
+lemma sat_session_secrecy:
+  "All s k #i. SecretNT(s, k)@i ==> not (Ex #j. K(k)@j)"
+
+// With the binding authenticated, relying on the partial context at RES
+// verification (before NAS SMC completes) is sound: VERIFIED here, FALSIFIED
+// in C_split_mme.spthy.
+lemma early_commit_agreement:
+  "All a k #i. CommitEarly(a, 'nt', k)@i & not (Ex s #r. RevealSat(s)@r)
+    ==> (Ex b #j. Running(b, 'nt', k)@j & #j < #i)"
+
+/* ---------- qualifying the early-commitment finding (revision) ---------- */
+
+// verified: a partial context that mismatches the UE's is never confirmed --
+// NAS Security Mode Complete cannot be produced for it, so the MME-NT never
+// reaches the sound commit point with a key the UE does not hold.
+lemma mismatch_never_completes:
+  "All s r k #j. NTAccepted(s, r, k)@j
+     & (Ex ue k1 #i. UEDerived(ue, r, k1)@i & not (k1 = k))
+     & not (Ex s2 #x. RevealSat(s2)@x)
+    ==> not (Ex #c. Commit(s, 'nt', k)@c)"
+
+// verified: the mismatch is an agreement failure, not a disclosure -- the
+// key held on board at RES time stays secret (absent capture).
+lemma early_commit_keys_secret:
+  "All a k #i. CommitEarly(a, 'nt', k)@i & not (Ex s #r. RevealSat(s)@r)
+    ==> not (Ex #j. K(k)@j)"
+
+// verified: the vector-burning desynchronisation of C_split_mme.spthy is no
+// longer reachable -- UE and MME-NT never hold different keys for one RAND.
+lemma no_av_burn:
+  "All ue s r k1 k2 #i #j. UEDerived(ue, r, k1)@i & NTAccepted(s, r, k2)@j
+     & not (Ex s2 #x. RevealSat(s2)@x)
+    ==> k1 = k2"
+
+// FALSIFIED: the permanent identifier travels in clear (identifier secrecy
+// only; unlinkability would need an equivalence-based analysis)
+lemma imsi_confidentiality:
+  "All ue imsi #i. UEAttach(ue, imsi)@i ==> not (Ex #j. K(imsi)@j)"
+
+end

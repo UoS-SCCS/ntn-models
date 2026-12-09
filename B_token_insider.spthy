@@ -1,0 +1,167 @@
+/*
+ * B_token_insider.spthy
+ * ---------------------------------------------------------------------------
+ * SUPPLEMENTARY to Scenario B (revision: shepherd item 1, "absence of
+ * malicious subscribers").
+ *
+ * The scenario models A-E assume honest subscribers: the Dolev-Yao attacker
+ * may act as an unauthenticated UE but holds no valid subscription. This
+ * theory lifts that assumption for the one scenario where it changes the
+ * outcome, the token gate, by adding a MALICIOUS SUBSCRIBER (Corrupt_UE:
+ * the attacker learns everything one enrolled UE knows).
+ *
+ * Two keyings of the payload-bound, one-time token are compared:
+ *
+ *   shared:        tok = mac(kv, <imsi, ctr, msg>)
+ *                  every enrolled UE can compute tokens under the
+ *                  satellite-wide key kv (as abstracted in
+ *                  B_token_assisted.spthy)
+ *   per-subscriber tok = mac(ku, <imsi, ctr, msg>),  ku = kdf(kv, imsi)
+ *                  the UE holds only its own ku; the satellite re-derives ku
+ *                  from kv and the claimed identity
+ *
+ * Results:
+ *   sanity_shared / sanity_persub   : verified
+ *   insider_forges_shared           : FALSIFIED -- one malicious subscriber
+ *                                     stores messages in the name of ANY
+ *                                     honest subscriber (it knows kv)
+ *   insider_contained_persub        : verified  -- with per-subscriber keys a
+ *                                     malicious subscriber cannot store
+ *                                     anything in the name of an honest one
+ *   insider_own_identity_persub     : verified (exists-trace) -- it can
+ *                                     still fill the buffer under its OWN
+ *                                     identity: attributable, and a matter
+ *                                     for quotas (quantitative, out of scope)
+ *   outsider_persub                 : verified  -- sanity: the per-subscriber
+ *                                     keying keeps the outsider guarantee
+ *
+ * Reading: the storage-authorisation guarantee reported for Scenario B is a
+ * guarantee against OUTSIDERS. Against insiders it additionally needs the
+ * token key to be per subscriber.
+ */
+
+theory B_token_insider
+begin
+
+functions: kdf/2, mac/2
+
+/* ---------- provisioning ---------- */
+
+rule Register_UE:
+  [ Fr(~k), Fr(~imsi) ]
+  --[ OnlyOnceUE($UE), Enrolled(~imsi) ]->
+  [ !Ltk($UE, ~imsi, ~k) ]
+
+restriction OnlyOnceUE:
+  "All x #i #j. OnlyOnceUE(x)@i & OnlyOnceUE(x)@j ==> #i = #j"
+
+// The two keyings are alternatives: each gets its own, independent satellite
+// key so that the lemmas about one are not affected by rules of the other.
+rule Provision_TokKey:
+  [ Fr(~kvs), Fr(~kv) ]
+  --[ OnlyOnceSat($SAT) ]->
+  [ !TokKeySh($HN, $SAT, ~kvs), !TokKey($HN, $SAT, ~kv) ]
+
+restriction OnlyOnceSat:
+  "All x #i #j. OnlyOnceSat(x)@i & OnlyOnceSat(x)@j ==> #i = #j"
+
+// per-subscriber token key handed to the UE (it never sees kv itself)
+rule Provision_UETok:
+  [ !TokKey($HN, $SAT, ~kv), !Ltk($UE, ~imsi, ~k) ]
+  -->
+  [ !UETok($UE, ~imsi, $SAT, kdf(~kv, ~imsi)) ]
+
+/* ---------- adversary capabilities beyond Dolev-Yao ---------- */
+
+// satellite capture: the validation key leaks
+rule Reveal_TokKey:
+  [ !TokKeySh($HN, $SAT, ~kvs), !TokKey($HN, $SAT, ~kv) ]
+  --[ RevealTok($SAT) ]->
+  [ Out(<~kvs, ~kv>) ]
+
+// malicious subscriber, shared keying: it knows its long-term key and kv
+rule Corrupt_UE_Shared:
+  [ !Ltk($UE, ~imsi, ~k), !TokKeySh($HN, $SAT, ~kvs) ]
+  --[ CorruptShared(~imsi) ]->
+  [ Out(<~imsi, ~k, ~kvs>) ]
+
+// malicious subscriber, per-subscriber keying: long-term key and own ku only
+rule Corrupt_UE_PerSub:
+  [ !Ltk($UE, ~imsi, ~k), !UETok($UE, ~imsi, $SAT, ku) ]
+  --[ CorruptPerSub(~imsi) ]->
+  [ Out(<~imsi, ~k, ku>) ]
+
+/* ---------- shared keying ---------- */
+
+rule UE_Send_Shared:
+  let tok = mac(~kvs, <~imsi, ~ctr, ~msg>) in
+  [ !Ltk($UE, ~imsi, ~k), !TokKeySh($HN, $SAT, ~kvs), Fr(~ctr), Fr(~msg) ]
+  --[ Sent_Sh($SAT, ~imsi, ~msg) ]->
+  [ Out(<'sf_sh', ~imsi, ~ctr, ~msg, tok>) ]
+
+rule Sat_Store_Shared:
+  [ !TokKeySh($HN, $SAT, ~kvs), In(<'sf_sh', imsi, ctr, msg, tok>) ]
+  --[ Eq(tok, mac(~kvs, <imsi, ctr, msg>))
+    , UsedCtr($SAT, ctr)
+    , Stored_Sh($SAT, imsi, msg) ]->
+  [ ]
+
+/* ---------- per-subscriber keying ---------- */
+
+rule UE_Send_PerSub:
+  let tok = mac(ku, <~imsi, ~ctr, ~msg>) in
+  [ !UETok($UE, ~imsi, $SAT, ku), Fr(~ctr), Fr(~msg) ]
+  --[ Sent_P($SAT, ~imsi, ~msg) ]->
+  [ Out(<'sf_p', ~imsi, ~ctr, ~msg, tok>) ]
+
+rule Sat_Store_PerSub:
+  let ku = kdf(~kv, imsi) in
+  [ !TokKey($HN, $SAT, ~kv), In(<'sf_p', imsi, ctr, msg, tok>) ]
+  --[ Eq(tok, mac(ku, <imsi, ctr, msg>))
+    , UsedCtr($SAT, ctr)
+    , Stored_P($SAT, imsi, msg) ]->
+  [ ]
+
+restriction Ctr_once:
+  "All s c #i #j. UsedCtr(s,c)@i & UsedCtr(s,c)@j ==> #i = #j"
+
+restriction Eq: "All a b #i. Eq(a,b)@i ==> a = b"
+
+/* ---------- lemmas ---------- */
+
+lemma sanity_shared: exists-trace
+  "Ex s i m #j. Stored_Sh(s,i,m)@j
+     & not (Ex s2 #r. RevealTok(s2)@r) & not (Ex x #r. CorruptShared(x)@r)"
+
+lemma sanity_persub: exists-trace
+  "Ex s i m #j. Stored_P(s,i,m)@j
+     & not (Ex s2 #r. RevealTok(s2)@r) & not (Ex x #r. CorruptPerSub(x)@r)"
+
+// FALSIFIED: with a satellite-wide key, an insider impersonates honest UEs
+lemma insider_forges_shared:
+  "All s i m #j. Stored_Sh(s,i,m)@j
+     & not (Ex s2 #r. RevealTok(s2)@r)
+     & not (Ex #r. CorruptShared(i)@r)
+    ==> (Ex #a. Sent_Sh(s,i,m)@a & #a < #j)"
+
+// verified: per-subscriber keys confine an insider to its own identity
+lemma insider_contained_persub:
+  "All s i m #j. Stored_P(s,i,m)@j
+     & not (Ex s2 #r. RevealTok(s2)@r)
+     & not (Ex #r. CorruptPerSub(i)@r)
+    ==> (Ex #a. Sent_P(s,i,m)@a & #a < #j)"
+
+// verified (exists-trace): the insider can still store under its own name
+lemma insider_own_identity_persub: exists-trace
+  "Ex s i m #j #c. Stored_P(s,i,m)@j & CorruptPerSub(i)@c
+     & not (Ex #a. Sent_P(s,i,m)@a)
+     & not (Ex s2 #r. RevealTok(s2)@r)"
+
+// verified: outsider guarantee is unchanged by the per-subscriber keying
+lemma outsider_persub:
+  "All s i m #j. Stored_P(s,i,m)@j
+     & not (Ex s2 #r. RevealTok(s2)@r)
+     & not (Ex x #r. CorruptPerSub(x)@r)
+    ==> (Ex #a. Sent_P(s,i,m)@a & #a < #j)"
+
+end

@@ -1,0 +1,181 @@
+/*
+ * D_onboard_iops_fullstate.spthy
+ * ---------------------------------------------------------------------------
+ * Scenario D under a FULL-STATE satellite compromise (revision: shepherd
+ * item 3 / review B, W3).
+ *
+ * D_onboard_iops.spthy reveals, on capture, the credential the scenario
+ * stations on board. Here capture exposes the full state of the on-board
+ * core, split into LONG-TERM CREDENTIALS (the derived key store K_nsat) and
+ * ACTIVE-SESSION STATE (the NAS context of each accepted session), with
+ * separate rules and actions; see the comment at the rules.
+ * E_onboard_fullk_fullstate.spthy is the same experiment for raw keys.
+ *
+ * Results:
+ *   sanity_full_run               : verified
+ *  compromise of ACTIVE SESSIONS only (no credential store revealed)
+ *   session_only_contained        : verified  -- only the dumped sessions are
+ *                                   exposed; others, on the same satellite
+ *                                   included, stay secret
+ *   session_only_creds_safe       : verified  -- the credential store is not
+ *                                   derivable from session state
+ *  compromise of LONG-TERM CREDENTIALS
+ *   mk_never_known                : verified  -- master key MK never leaks
+ *   creds_cross_sat_contained     : verified  -- other satellites' sessions
+ *                                   stay secret
+ *   creds_same_sat_all_sessions   : FALSIFIED -- every session of the
+ *                                   captured satellite is exposed, including
+ *                                   those whose state was never dumped
+ *   agreement_ue_to_net_other_sat : verified  -- no impersonation of a UE to
+ *                                   an uncaptured satellite
+ */
+
+theory D_onboard_iops_fullstate
+begin
+
+functions: kdf/2, mac/2, f2/2
+
+/* ---------- provisioning ---------- */
+
+// Subscriber with master key MK; home operator derives K_nsat for satellite
+// $SAT and provisions it into that satellite's on-board HSS.
+rule Register_UE:
+  [ Fr(~mk), Fr(~imsi) ]
+  --[ OnlyOnceUE($UE), UEHasMK($UE, ~imsi, ~mk) ]->
+  [ !Msk($UE, ~imsi, ~mk), !HomeOp($HN, ~imsi, ~mk) ]
+
+restriction OnlyOnceUE:
+  "All x #i #j. OnlyOnceUE(x)@i & OnlyOnceUE(x)@j ==> #i = #j"
+
+rule Provision_Sat:
+  let knsat = kdf(~mk, $SAT) in
+  [ !HomeOp($HN, ~imsi, ~mk) ]
+  --[ SatProvisioned($SAT, ~imsi), SatKey($SAT, knsat) ]->
+  [ !SatHSS($SAT, ~imsi, knsat) ]
+
+/* ---------- full-state compromise of the on-board core ----------
+ * The state a captured on-board core exposes is split in two, each with its
+ * own rule and action, so that lemmas can tell them apart:
+ *
+ *  (1) LONG-TERM CREDENTIALS  Reveal_Sat_Creds   / RevealCreds(sat)
+ *      the on-board HSS store: here the derived keys K_nsat (in Model E the
+ *      permanent keys K). From it the attacker can mint authentication
+ *      vectors and recompute every session key of that store, past or future.
+ *
+ *  (2) ACTIVE-SESSION STATE   Reveal_Sat_Session / RevealSession(sat, k)
+ *      the NAS security context of one session the satellite has accepted
+ *      (from RES verification on, i.e. including partial contexts not yet
+ *      confirmed by NAS SMC): the session anchor from which NAS keys derive.
+ *
+ * Identifiers (IMSI), RAND and AUTN are already public in the model, and the
+ * pending-challenge state (K_nsat, RAND) is covered by (1).
+ */
+
+rule Reveal_Sat_Creds:
+  [ !SatHSS($SAT, ~imsi, knsat) ]
+  --[ RevealCreds($SAT) ]->
+  [ Out(knsat) ]
+
+rule Reveal_Sat_Session:
+  [ !SatSession($SAT, kses) ]
+  --[ RevealSession($SAT, kses) ]->
+  [ Out(kses) ]
+
+/* ---------- single-pass AKA against the on-board core ---------- */
+
+// UE reads the satellite identity from SIB broadcast, derives K_nsat, attaches
+rule UE_Attach:
+  [ !Msk($UE, ~imsi, ~mk) ]
+  --[ UEAttach($UE, ~imsi) ]->
+  [ Out(<'attach', ~imsi>), UE_St1($UE, ~imsi, ~mk) ]
+
+rule Sat_Chal:
+  [ !SatHSS($SAT, ~imsi, knsat), In(<'attach', ~imsi>), Fr(~rand) ]
+  --[ SatChal($SAT, ~imsi, ~rand) ]->
+  [ Out(<'authreq', $SAT, ~rand, mac(knsat, ~rand)>)
+  , Sat_St1($SAT, ~imsi, knsat, ~rand) ]
+
+rule UE_AuthResp:
+  let knsat = kdf(~mk, sat)
+      autn  = mac(knsat, rand)
+      kses  = kdf(knsat, rand)
+  in
+  [ UE_St1($UE, ~imsi, ~mk), In(<'authreq', sat, rand, autn>) ]
+  --[ FreshChal($UE, rand)
+    , Running($UE, 'net', kses) ]->
+  [ Out(<'authresp', f2(knsat, rand)>), UE_St2($UE, ~imsi, kses, sat) ]
+
+rule Sat_Verify:
+  let kses = kdf(knsat, ~rand) in
+  [ Sat_St1($SAT, ~imsi, knsat, ~rand), In(<'authresp', res>) ]
+  --[ Eq(res, f2(knsat, ~rand))
+    , SatAccept($SAT, ~imsi, kses)
+    , Running($SAT, 'ue', kses) ]->
+  // from here on the satellite holds this session's context as live state
+  [ Out(<'smc', mac(kses, 'smc')>), Sat_St2($SAT, ~imsi, kses)
+  , !SatSession($SAT, kses) ]
+
+rule UE_SMC:
+  [ UE_St2($UE, ~imsi, kses, sat), In(<'smc', m>) ]
+  --[ Eq(m, mac(kses, 'smc'))
+    , UEDone($UE, ~imsi, kses)
+    , SecretUE(sat, kses)
+    , Running($UE, 'net2', kses)
+    , Commit($UE, 'ue', kses) ]->
+  [ Out(<'smcc', mac(kses, 'smcc')>) ]
+
+rule Sat_Done:
+  [ Sat_St2($SAT, ~imsi, kses), In(<'smcc', m>) ]
+  --[ Eq(m, mac(kses, 'smcc'))
+    , SecretNT($SAT, kses)
+    , Commit($SAT, 'net', kses) ]->
+  [ ]
+
+restriction Eq: "All a b #i. Eq(a,b)@i ==> a = b"
+
+restriction SQN_freshness:
+  "All u r #i #j. FreshChal(u,r)@i & FreshChal(u,r)@j ==> #i = #j"
+
+/* ---------- lemmas ---------- */
+
+lemma sanity_full_run: exists-trace
+  "Ex ue imsi k #i. UEDone(ue, imsi, k)@i
+     & not (Ex s #j. RevealCreds(s)@j) & not (Ex s k2 #j. RevealSession(s, k2)@j)"
+
+/* ----- active-session compromise only ----- */
+
+lemma session_only_contained:
+  "All s k #i. SecretNT(s, k)@i
+     & not (Ex s2 #r. RevealCreds(s2)@r)
+     & not (Ex #r. RevealSession(s, k)@r)
+    ==> not (Ex #j. K(k)@j)"
+
+lemma session_only_creds_safe:
+  "All s kn #i. SatKey(s, kn)@i & not (Ex s2 #r. RevealCreds(s2)@r)
+    ==> not (Ex #j. K(kn)@j)"
+
+/* ----- long-term-credential compromise ----- */
+
+lemma mk_never_known:
+  "not (Ex ue imsi mk #r #j. UEHasMK(ue, imsi, mk)@r & K(mk)@j)"
+
+lemma creds_cross_sat_contained:
+  "All s2 k #i. SecretNT(s2, k)@i
+     & (All s #r. RevealCreds(s)@r ==> not (s = s2))
+     & not (Ex #r. RevealSession(s2, k)@r)
+    ==> not (Ex #j. K(k)@j)"
+
+// FALSIFIED: with the credential store of s, sessions of s are exposed even
+// if their state was never dumped
+lemma creds_same_sat_all_sessions:
+  "All s k #i. SecretNT(s, k)@i
+     & not (Ex #r. RevealSession(s, k)@r)
+    ==> not (Ex #j. K(k)@j)"
+
+lemma agreement_ue_to_net_other_sat:
+  "All a k #i. Commit(a, 'net', k)@i
+     & (All s #r. RevealCreds(s)@r ==> not (s = a))
+     & not (Ex #r. RevealSession(a, k)@r)
+    ==> (Ex b #j. Running(b, 'net2', k)@j & #j < #i)"
+
+end

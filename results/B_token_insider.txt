@@ -1,0 +1,14 @@
+summary of summaries:
+
+analyzed: B_token_insider.spthy
+
+  processing time: 1.53s
+  
+  sanity_shared (exists-trace): verified (7 steps)
+  sanity_persub (exists-trace): verified (7 steps)
+  insider_forges_shared (all-traces): falsified - found trace (5 steps)
+  insider_contained_persub (all-traces): verified (8 steps)
+  insider_own_identity_persub (exists-trace): verified (8 steps)
+  outsider_persub (all-traces): verified (8 steps)
+
+==============================================================================

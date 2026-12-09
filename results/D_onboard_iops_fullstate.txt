@@ -1,0 +1,15 @@
+summary of summaries:
+
+analyzed: D_onboard_iops_fullstate.spthy
+
+  processing time: 1.36s
+  
+  sanity_full_run (exists-trace): verified (8 steps)
+  session_only_contained (all-traces): verified (20 steps)
+  session_only_creds_safe (all-traces): verified (5 steps)
+  mk_never_known (all-traces): verified (2 steps)
+  creds_cross_sat_contained (all-traces): verified (20 steps)
+  creds_same_sat_all_sessions (all-traces): falsified - found trace (11 steps)
+  agreement_ue_to_net_other_sat (all-traces): verified (17 steps)
+
+==============================================================================

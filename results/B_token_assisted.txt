@@ -1,0 +1,22 @@
+summary of summaries:
+
+analyzed: B_token_assisted.spthy
+
+  processing time: 3.96s
+  
+  sanity_static (exists-trace): verified (7 steps)
+  sanity_counter (exists-trace): verified (7 steps)
+  sanity_bound (exists-trace): verified (7 steps)
+  storage_auth_static (all-traces): falsified - found trace (7 steps)
+  storage_auth_counter (all-traces): falsified - found trace (7 steps)
+  storage_auth_bound (all-traces): verified (6 steps)
+  inj_storage_auth_bound (all-traces): verified (16 steps)
+  aka_secrecy_under_tok_reveal (all-traces): verified (11 steps)
+  storage_auth_bound_under_reveal (all-traces): falsified - found trace (5 steps)
+  sanity_ground_aka (exists-trace): verified (8 steps)
+  aka_secrecy_ue_under_tok_reveal (all-traces): verified (4 steps)
+  ground_agreement_ue_to_net (all-traces): verified (40 steps)
+  ground_agreement_net_to_ue (all-traces): verified (13 steps)
+  imsi_confidentiality (all-traces): falsified - found trace (4 steps)
+
+==============================================================================

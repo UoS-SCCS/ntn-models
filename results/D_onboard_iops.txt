@@ -1,0 +1,17 @@
+summary of summaries:
+
+analyzed: D_onboard_iops.spthy
+
+  processing time: 1.48s
+  
+  sanity_full_run (exists-trace): verified (8 steps)
+  session_key_secrecy (all-traces): verified (17 steps)
+  agreement_ue_to_net (all-traces): verified (21 steps)
+  agreement_net_to_ue (all-traces): verified (20 steps)
+  mk_never_known (all-traces): verified (2 steps)
+  cross_sat_secrecy_under_compromise (all-traces): verified (17 steps)
+  compromised_sat_sessions (all-traces): falsified - found trace (11 steps)
+  res_time_agreement (all-traces): verified (8 steps)
+  imsi_confidentiality (all-traces): falsified - found trace (4 steps)
+
+==============================================================================

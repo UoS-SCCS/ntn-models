@@ -1,0 +1,142 @@
+/*
+ * Model A -- S&F satellite operation, RAN-only on board (transparent/regenerative gNB),
+ * security terminated at the GROUND core (MME/AMF + HSS/UDM).
+ *
+ * Abstracts EPS-AKA / 5G-AKA run over a store-and-forward satellite:
+ * the satellite is an untrusted relay (subsumed by the Dolev-Yao network).
+ * Captures the TR 33.700-29 baseline (cf. Solutions #6, #17, #22; KI#1, KI#2):
+ *   - permanent identifier sent in the clear in the initial Attach (IoT NTN / EPS),
+ *   - unprotected Attach/Registration Reject with wait timer (Solution #31 threat),
+ *   - AKA needs a full feeder-link round trip (two satellite passes).
+ *
+ *  results:
+ *   sanity_full_run           : verified (protocol completes)
+ *   secrecy_kasme             : verified (session key secret)
+ *   secrecy_kasme_ue          : verified
+ *   agreement_ue_to_net       : verified (injective agreement on KASME)
+ *   agreement_net_to_ue       : verified
+ *   imsi_confidentiality      : FALSIFIED  -> KI#2 privacy threat (clear IMSI/attach)
+ *   reject_authenticity       : FALSIFIED  -> unprotected reject / DoS on UE (Sol #31)
+ */
+
+theory A_ground_aka
+begin
+
+functions: kdf/2, mac/2, f2/2   // f2: AKA response function, kdf: key derivation
+
+/* ---------- provisioning ---------- */
+
+rule Register_UE:
+  [ Fr(~k), Fr(~imsi) ]
+  --[ OnlyOnce($UE) ]->
+  [ !Ltk($UE, ~imsi, ~k), !HSS($HN, ~imsi, ~k) ]
+
+restriction OnlyOnce:
+  "All x #i #j. OnlyOnce(x)@i & OnlyOnce(x)@j ==> #i = #j"
+
+/* ---------- pass 1: UE -> satellite (stored) -> ground ---------- */
+
+// UE sends Attach Request with permanent identifier in the clear (EPS S&F baseline)
+rule UE_Attach:
+  [ !Ltk($UE, ~imsi, ~k) ]
+  --[ UEAttach($UE, ~imsi) ]->
+  [ Out(<'attach', ~imsi>), UE_St1($UE, ~imsi, ~k) ]
+
+// Ground MME receives forwarded attach (after feeder link), gets AV from HSS
+// (MME<->HSS link protected by NDS/IP: modelled as local pairing of facts)
+rule MME_GetAV:
+  [ In(<'attach', imsi>), !HSS($HN, imsi, k), Fr(~rand) ]
+  --[ MMEStart($HN, imsi, ~rand) ]->
+  [ Out(<'authreq', ~rand, mac(k, ~rand)>)          // RAND, AUTN
+  , MME_St1($HN, imsi, k, ~rand) ]
+
+/* ---------- pass 2: challenge delivered on next service-link window ---------- */
+
+rule UE_AuthResp:
+  let autn = mac(~k, rand)
+      res  = f2(~k, rand)
+      kasme = kdf(~k, rand)
+  in
+  [ UE_St1($UE, ~imsi, ~k), In(<'authreq', rand, autn>) ]
+  --[ UEAccept($UE, ~imsi, kasme)
+    , SecretUE(kasme)
+    , FreshChal($UE, rand)      // SQN-based replay check (TS 33.102); see Sol #3
+    , Running($UE, 'net', kasme) ]->
+  [ Out(<'authresp', res>), UE_St2($UE, ~imsi, ~k, kasme) ]
+
+rule MME_Verify:
+  let resx  = f2(k, ~rand)
+      kasme = kdf(k, ~rand)
+  in
+  [ MME_St1($HN, imsi, k, ~rand), In(<'authresp', resx>) ]
+  --[ NetAccept($HN, imsi, kasme)
+    , Secret(kasme)
+    , Commit($HN, 'net', kasme)
+    , Running($HN, 'ue', kasme) ]->
+  [ Out(<'smc', mac(kasme, 'smc')>), MME_St2($HN, imsi, kasme) ]
+
+rule UE_SMC:
+  [ UE_St2($UE, ~imsi, ~k, kasme), In(<'smc', m>) ]
+  --[ Eq(m, mac(kasme, 'smc'))
+    , UEDone($UE, ~imsi, kasme)
+    , Commit($UE, 'ue', kasme) ]->
+  [ ]
+
+/* ---------- unprotected reject (Solution #31 threat surface) ---------- */
+
+// Before any security context exists the UE must accept an unauthenticated
+// Attach Reject carrying a wait timer / satellite list.
+rule UE_AcceptReject:
+  [ UE_St1($UE, ~imsi, ~k), In(<'reject', waittimer>) ]
+  --[ UERejected($UE, ~imsi, waittimer) ]->
+  [ ]
+
+// The genuine network may send a reject (e.g. S&F wait timer, Sol #36 step 2)
+rule MME_Reject:
+  [ In(<'attach', imsi>), Fr(~t) ]
+  --[ NetRejected(imsi, ~t) ]->
+  [ Out(<'reject', ~t>) ]
+
+restriction Eq: "All a b #i. Eq(a,b)@i ==> a = b"
+
+// Abstraction of AKA sequence-number (SQN) freshness checking at the USIM:
+// each challenge is accepted at most once per UE. Removing this restriction
+// falsifies agreement_net_to_ue via challenge replay -- the risk that
+// S&F SQN-management schemes (Solution #3, time-based SQN in Solution #1) address.
+restriction SQN_freshness:
+  "All u r #i #j. FreshChal(u,r)@i & FreshChal(u,r)@j ==> #i = #j"
+
+/* ---------- lemmas ---------- */
+
+lemma sanity_full_run: exists-trace
+  "Ex ue imsi k #i. UEDone(ue, imsi, k)@i"
+
+lemma secrecy_kasme:
+  "All k #i. Secret(k)@i ==> not (Ex #j. K(k)@j)"
+
+lemma secrecy_kasme_ue:
+  "All k #i. SecretUE(k)@i ==> not (Ex #j. K(k)@j)"
+
+// injective agreement of the network on the UE's view of KASME
+lemma agreement_ue_to_net:
+  "All a k #i. Commit(a, 'net', k)@i
+    ==> (Ex b #j. Running(b, 'net', k)@j & #j < #i
+         & not (Ex a2 #i2. Commit(a2, 'net', k)@i2 & not (#i2 = #i)))"
+
+lemma agreement_net_to_ue:
+  "All a k #i. Commit(a, 'ue', k)@i
+    ==> (Ex b #j. Running(b, 'ue', k)@j & #j < #i
+         & not (Ex a2 #i2. Commit(a2, 'ue', k)@i2 & not (#i2 = #i)))"
+
+// KI#2: the permanent identifier must not be learnable by a passive attacker.
+// FALSIFIED: the initial attach carries it in the clear.
+lemma imsi_confidentiality:
+  "All ue imsi #i. UEAttach(ue, imsi)@i ==> not (Ex #j. K(imsi)@j)"
+
+// Solution #31 threat: a UE should only act on a reject the network sent.
+// FALSIFIED: attacker injects an arbitrary wait timer (DoS on the UE).
+lemma reject_authenticity:
+  "All ue imsi t #i. UERejected(ue, imsi, t)@i
+    ==> (Ex imsi2 #j. NetRejected(imsi2, t)@j & #j < #i)"
+
+end

@@ -1,0 +1,223 @@
+/*
+ * BC_composed.spthy
+ * ---------------------------------------------------------------------------
+ * A COMPOSED deployment (revision: shepherd item 4 / review B, W7).
+ *
+ * The Scenario-B token gate (Solutions #10/#11/#14) is layered on the
+ * Scenario-C split-MME flow (Solutions #36/#37). Before the on-board MME-NT
+ * runs the split-MME AKA for a UE, the satellite requires a fresh token
+ * issued for that UE's attach; only admitted attaches reach the on-board
+ * challenge. The token here is one-time and bound to the attach it
+ * authorises, tok = mac(k_v, <imsi, ctr>).
+ *
+ * What the composition ADDS (properties neither part has alone):
+ *   gated_admission          : verified -- the satellite admits only attaches
+ *                              that a token holder sent (absent k_v reveal)
+ *   no_vector_spent_for_outsiders : verified -- an on-board authentication
+ *                              vector is consumed only for a UE that itself
+ *                              presented a token: outsiders cannot make the
+ *                              satellite spend its provisioned vectors
+ *
+ * What the composition KEEPS from C:
+ *   secrecy_nas_keys         : verified
+ *   agreement_ue_to_nt       : verified (at NAS Security Mode Complete)
+ *   agreement_nt_to_ue       : verified
+ *
+ * What the composition does NOT repair:
+ *   early_commit_agreement   : FALSIFIED -- as in C. The token authenticates
+ *                              the UE's ATTACH towards the satellite (first
+ *                              message, uplink). The early-commitment issue
+ *                              lies in the satellite identity announced with
+ *                              the CHALLENGE (second message, downlink), which
+ *                              enters the UE's derivation of KASME*. The token
+ *                              does not cover that message, so an admitted,
+ *                              honest UE can still be led to derive KASME* for
+ *                              another satellite identity.
+ *   av_burn_still_possible   : verified (exists-trace) -- hence the consumed
+ *                              vector / unusable context of Model C remains
+ *                              reachable for an admitted UE
+ *   gated_admission_tok_reveal : FALSIFIED -- with k_v leaked the gate
+ *                              collapses (as in B)
+ */
+
+theory BC_composed
+begin
+
+functions: kdf/2, mac/2, f2/2
+
+/* ---------- provisioning ---------- */
+
+rule Register_UE:
+  [ Fr(~k), Fr(~imsi) ]
+  --[ OnlyOnceUE($UE) ]->
+  [ !Ltk($UE, ~imsi, ~k), !HSS($HN, ~imsi, ~k) ]
+
+restriction OnlyOnceUE:
+  "All x #i #j. OnlyOnceUE(x)@i & OnlyOnceUE(x)@j ==> #i = #j"
+
+// B gate: HN provisions the satellite's (and UE's) token-validation key k_v.
+rule Provision_TokKey:
+  [ Fr(~kv) ]
+  --[ OnlyOnceSat($SAT) ]->
+  [ !TokKey($HN, $SAT, ~kv) ]
+
+restriction OnlyOnceSat:
+  "All x #i #j. OnlyOnceSat(x)@i & OnlyOnceSat(x)@j ==> #i = #j"
+
+rule Reveal_TokKey:
+  [ !TokKey($HN, $SAT, ~kv) ]
+  --[ RevealTok($SAT) ]->
+  [ Out(~kv) ]
+
+/* ---------- C: ground AKA + KASME* provisioning over NDS/IP feeder ---------- */
+
+rule MMET_Provision:
+  let kasme  = kdf(k, ~rand)
+      kasmes = kdf(kasme, $SAT)
+  in
+  [ In(<'attach', imsi>), !HSS($HN, imsi, k), Fr(~rand) ]
+  --[ Provisioned($HN, $SAT, imsi, kasmes) ]->
+  [ SChan($HN, $SAT, <imsi, ~rand, mac(k, ~rand), f2(k, ~rand), kasmes>)
+  , !MMET_St($HN, imsi, k, ~rand, kasme) ]
+
+rule MMENT_Recv:
+  [ SChan($HN, $SAT, <imsi, rand, autn, xres, kasmes>) ]
+  -->
+  [ !MMENT_St($SAT, imsi, rand, autn, xres, kasmes) ]
+
+// satellite capture: full on-board MME-NT state for this UE (AV and KASME*)
+rule Reveal_Sat:
+  [ !MMENT_St($SAT, imsi, rand, autn, xres, kasmes) ]
+  --[ RevealSat($SAT) ]->
+  [ Out(<rand, autn, xres, kasmes>) ]
+
+/* ---------- composition: token-gated attach (B) before on-board AKA (C) ----- */
+
+// UE sends a token-gated attach: a one-time token authorises THIS UE's attach.
+rule UE_GatedAttach:
+  let tok = mac(~kv, <~imsi, ~ctr>) in
+  [ !Ltk($UE, ~imsi, ~k), !TokKey($HN, $SAT, ~kv), Fr(~ctr) ]
+  --[ UEAttach($UE, ~imsi), SentTok($SAT, ~imsi, ~ctr) ]->
+  [ Out(<'gattach', ~imsi, ~ctr, tok>), UE_St1($UE, ~imsi, ~k) ]
+
+// The satellite ADMITS the attach only if the token verifies and is fresh;
+// admission opens a one-shot Gate carrying the provisioned AV + KASME*.
+rule Sat_Admit:
+  [ !TokKey($HN, $SAT, ~kv),
+    !MMENT_St($SAT, imsi, rand, autn, xres, kasmes),
+    In(<'gattach', imsi, ctr, tok>) ]
+  --[ Eq(tok, mac(~kv, <imsi, ctr>))
+    , UsedCtr($SAT, ctr)
+    , Admitted($SAT, imsi, ctr) ]->
+  [ Gate($SAT, imsi, rand, autn, xres, kasmes) ]
+
+restriction Ctr_once:
+  "All s c #i #j. UsedCtr(s,c)@i & UsedCtr(s,c)@j ==> #i = #j"
+
+// gated challenge: only an admitted UE is challenged on board
+rule MMENT_Chal:
+  [ Gate($SAT, imsi, rand, autn, xres, kasmes) ]
+  --[ Challenged($SAT, imsi) ]->
+  [ Out(<'authreq', $SAT, rand, autn>)
+  , GSt($SAT, imsi, rand, autn, xres, kasmes) ]
+
+rule UE_AuthResp:
+  let autn   = mac(~k, rand)
+      kasme  = kdf(~k, rand)
+      kasmes = kdf(kasme, sat)
+  in
+  [ UE_St1($UE, ~imsi, ~k), In(<'authreq', sat, rand, autn>) ]
+  --[ FreshChal($UE, rand)
+    , UEDerived($UE, rand, kasmes)
+    , Running($UE, 'nt', kasmes) ]->
+  [ Out(<'authresp', f2(~k, rand)>), UE_St2($UE, ~imsi, kasmes, sat) ]
+
+// RES verification: partial context on board (CommitEarly), as in Model C
+rule MMENT_Verify:
+  [ GSt($SAT, imsi, rand, autn, xres, kasmes), In(<'authresp', xres>) ]
+  --[ NTAccept($SAT, imsi, kasmes)
+    , NTAccepted($SAT, rand, kasmes)
+    , OnceNT($SAT, rand)
+    , CommitEarly($SAT, 'nt', kasmes)
+    , Running($SAT, 'ue', kasmes) ]->
+  [ Out(<'smc', mac(kasmes, 'smc')>), MMENT_St2($SAT, imsi, kasmes) ]
+
+rule UE_SMC:
+  [ UE_St2($UE, ~imsi, kasmes, sat), In(<'smc', m>) ]
+  --[ Eq(m, mac(kasmes, 'smc'))
+    , UEDone($UE, ~imsi, kasmes)
+    , SecretUE(sat, kasmes)
+    , Running($UE, 'nt', kasmes)
+    , Commit($UE, 'ue', kasmes) ]->
+  [ Out(<'smcc', mac(kasmes, 'smcc')>) ]
+
+// sound (SMC-complete) commit
+rule MMENT_Done:
+  [ MMENT_St2($SAT, imsi, kasmes), In(<'smcc', m>) ]
+  --[ Eq(m, mac(kasmes, 'smcc'))
+    , SecretNT($SAT, kasmes)
+    , Commit($SAT, 'nt', kasmes) ]->
+  [ ]
+
+restriction Eq: "All a b #i. Eq(a,b)@i ==> a = b"
+
+restriction SQN_freshness:
+  "All u r #i #j. FreshChal(u,r)@i & FreshChal(u,r)@j ==> #i = #j"
+
+restriction AV_single_use:
+  "All s r #i #j. OnceNT(s,r)@i & OnceNT(s,r)@j ==> #i = #j"
+
+/* ---------- lemmas ---------- */
+
+lemma sanity_full_run: exists-trace
+  "Ex ue imsi k #i. UEDone(ue, imsi, k)@i
+     & not (Ex s #j. RevealSat(s)@j) & not (Ex s #j. RevealTok(s)@j)"
+
+/* ----- added by the composition ----- */
+
+lemma gated_admission:
+  "All s imsi ctr #i. Admitted(s, imsi, ctr)@i
+     & not (Ex ss #r. RevealTok(ss)@r)
+    ==> (Ex #j. SentTok(s, imsi, ctr)@j & #j < #i)"
+
+lemma no_vector_spent_for_outsiders:
+  "All s imsi k #i. NTAccept(s, imsi, k)@i
+     & not (Ex ss #r. RevealTok(ss)@r)
+    ==> (Ex ctr #j. SentTok(s, imsi, ctr)@j & #j < #i)"
+
+/* ----- kept from Scenario C ----- */
+
+lemma secrecy_nas_keys:
+  "All s k #i. SecretNT(s, k)@i & not (Ex #r. RevealSat(s)@r)
+    ==> not (Ex #j. K(k)@j)"
+
+lemma agreement_ue_to_nt:
+  "All a k #i. Commit(a, 'nt', k)@i & not (Ex s #r. RevealSat(s)@r)
+    ==> (Ex b #j. Running(b, 'nt', k)@j & #j < #i
+         & not (Ex a2 #i2. Commit(a2, 'nt', k)@i2 & not (#i2 = #i)))"
+
+lemma agreement_nt_to_ue:
+  "All a k #i. Commit(a, 'ue', k)@i & not (Ex s #r. RevealSat(s)@r)
+    ==> (Ex b #j. Running(b, 'ue', k)@j & #j < #i
+         & not (Ex a2 #i2. Commit(a2, 'ue', k)@i2 & not (#i2 = #i)))"
+
+/* ----- not repaired by the composition ----- */
+
+// FALSIFIED, with neither capture nor token-key reveal: the gate does not
+// authenticate the satellite identity that enters the UE's key derivation
+lemma early_commit_agreement:
+  "All a k #i. CommitEarly(a, 'nt', k)@i
+     & not (Ex s #r. RevealSat(s)@r) & not (Ex s #r. RevealTok(s)@r)
+    ==> (Ex b #j. Running(b, 'nt', k)@j & #j < #i)"
+
+lemma av_burn_still_possible: exists-trace
+  "Ex ue s r k1 k2 #i #j. UEDerived(ue, r, k1)@i & NTAccepted(s, r, k2)@j
+     & not (k1 = k2)
+     & not (Ex s2 #x. RevealSat(s2)@x) & not (Ex s2 #x. RevealTok(s2)@x)"
+
+// FALSIFIED: the gate depends on k_v
+lemma gated_admission_tok_reveal:
+  "All s imsi ctr #i. Admitted(s, imsi, ctr)@i
+    ==> (Ex #j. SentTok(s, imsi, ctr)@j & #j < #i)"
+
+end

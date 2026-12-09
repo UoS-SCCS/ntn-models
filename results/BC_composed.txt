@@ -1,0 +1,17 @@
+summary of summaries:
+
+analyzed: BC_composed.spthy
+
+  processing time: 3.75s
+  
+  sanity_full_run (exists-trace): verified (12 steps)
+  gated_admission (all-traces): verified (8 steps)
+  no_vector_spent_for_outsiders (all-traces): verified (7 steps)
+  secrecy_nas_keys (all-traces): verified (27 steps)
+  agreement_ue_to_nt (all-traces): verified (25 steps)
+  agreement_nt_to_ue (all-traces): verified (22 steps)
+  early_commit_agreement (all-traces): falsified - found trace (11 steps)
+  av_burn_still_possible (exists-trace): verified (12 steps)
+  gated_admission_tok_reveal (all-traces): falsified - found trace (7 steps)
+
+==============================================================================

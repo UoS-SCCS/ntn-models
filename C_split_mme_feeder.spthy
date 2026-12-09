@@ -1,0 +1,287 @@
+/*
+ * C_split_mme_feeder.spthy
+ * ---------------------------------------------------------------------------
+ * Scenario C with a CORRUPTIBLE FEEDER LINK (revision: shepherd item 5 /
+ * review B, W6).
+ *
+ * In C_split_mme.spthy the MME-T -> MME-NT delivery of (AV, KASME*) is a
+ * secure channel, standing for the NDS/IP protection the TR assumes. Here that
+ * assumption is taken apart. The attacker may, per satellite,
+ *   - read a delivery            (FeederRead:  confidentiality lost),
+ *   - inject a forged delivery   (FeederWrite: integrity lost),
+ *   - discard a delivery         (FeederDrop:  availability lost),
+ * and each lemma states which of these it tolerates. Satellite capture
+ * (Reveal_Sat) is excluded throughout so that effects are attributable to the
+ * link alone.
+ *
+ * Results, by the link property each conclusion depends on:
+ *
+ *  holds under ANY feeder compromise (no dependence on the link)
+ *   ltk_safe_any_feeder              : verified  long-term key K
+ *   ground_anchor_safe_any_feeder    : verified  ground anchor KASME
+ *   ue_key_secret_if_unread          : verified  the UE's KASME*, unless that
+ *                                                satellite's delivery was read
+ *
+ *  depends on CONFIDENTIALITY of the link
+ *   conf_baseline_secrecy            : verified  (no read, no write)
+ *   conf_loss_breaks_session_secrecy : FALSIFIED reading a delivery exposes
+ *                                                that satellite's KASME*
+ *   conf_loss_contained_per_sat      : verified  satellites whose deliveries
+ *                                                were not read are unaffected
+ *   conf_loss_breaks_ue_side_agreement: FALSIFIED attacker can then play the
+ *                                                MME-NT towards the UE
+ *   conf_loss_breaks_net_side_agreement: FALSIFIED and the UE towards the
+ *                                                MME-NT (it knows XRES, KASME*)
+ *
+ *  depends on INTEGRITY of the link
+ *   int_baseline_agreement_ue_to_nt  : verified  (no read, no write)
+ *   int_loss_breaks_net_side_agreement: FALSIFIED a forged delivery makes the
+ *                                                MME-NT accept a UE that never
+ *                                                ran (admission of impostors)
+ *   int_loss_ue_side_agreement_holds : verified  the UE is still never fooled
+ *   int_loss_ue_key_secret           : verified  nor is its key exposed
+ *
+ *  depends on AVAILABILITY of the link
+ *   avail_safety_unaffected          : (all lemmas above are over all traces,
+ *                                       hence over every drop/delay schedule)
+ *   avail_onboard_auth_needs_delivery: verified  no on-board acceptance
+ *                                                without a prior delivery
+ *   avail_drop_blocks_session        : verified (exists-trace) a dropped
+ *                                                delivery leaves the UE
+ *                                                attached-but-unserved
+ */
+
+theory C_split_mme_feeder
+begin
+
+functions: kdf/2, mac/2, f2/2
+
+/* ---------- provisioning ---------- */
+
+rule Register_UE:
+  [ Fr(~k), Fr(~imsi) ]
+  --[ OnlyOnceUE($UE), UEHasK($UE, ~imsi, ~k) ]->
+  [ !Ltk($UE, ~imsi, ~k), !HSS($HN, ~imsi, ~k) ]
+
+restriction OnlyOnceUE:
+  "All x #i #j. OnlyOnceUE(x)@i & OnlyOnceUE(x)@j ==> #i = #j"
+
+/* ---------- ground: AKA + KASME* derivation (feeder-link phase) ---------- */
+
+// UE attach forwarded to ground (pass 1); MME-T obtains AV, derives KASME and
+// the satellite-bound KASME* for serving satellite $SAT, and provisions MME-NT.
+// MME-T <-> MME-NT feeder link protected by NDS/IP: secure channel fact SChan.
+rule MMET_Provision:
+  let kasme  = kdf(k, ~rand)
+      kasmes = kdf(kasme, $SAT)
+  in
+  [ In(<'attach', imsi>), !HSS($HN, imsi, k), Fr(~rand) ]
+  --[ Provisioned($HN, $SAT, imsi, kasmes), GroundAnchor(kasme) ]->
+  [ SChan($HN, $SAT, <imsi, ~rand, mac(k, ~rand), f2(k, ~rand), kasmes>)
+  , !OnFeeder($SAT, <imsi, ~rand, mac(k, ~rand), f2(k, ~rand), kasmes>)
+  , !MMET_St($HN, imsi, k, ~rand, kasme) ]
+
+/* ---------- the corruptible feeder link ----------
+ * Three attacker capabilities, each with its own action so that every lemma
+ * can state which of them it tolerates:
+ *   FeederRead(sat)   loss of CONFIDENTIALITY: a delivery to sat is read
+ *   FeederWrite(sat)  loss of INTEGRITY: a forged delivery is accepted by sat
+ *   FeederDrop(sat)   loss of AVAILABILITY: a delivery to sat is discarded
+ * (delay and reordering need no rule: delivery may happen at any later time)
+ */
+
+rule Feeder_Read:
+  [ !OnFeeder($SAT, m) ]
+  --[ FeederRead($SAT) ]->
+  [ Out(m) ]
+
+rule Feeder_Write:
+  [ In(<imsi, rand, autn, xres, kasmes>) ]
+  --[ FeederWrite($SAT) ]->
+  [ SChan($HN, $SAT, <imsi, rand, autn, xres, kasmes>) ]
+
+rule Feeder_Drop:
+  [ SChan($HN, $SAT, m) ]
+  --[ FeederDrop($SAT) ]->
+  [ ]
+
+// MME-NT on board receives the AV + KASME* (satellite-side of secure channel)
+rule MMENT_Recv:
+  [ SChan($HN, $SAT, <imsi, rand, autn, xres, kasmes>) ]
+  --[ Delivered($SAT, imsi, kasmes) ]->
+  [ !MMENT_St($SAT, imsi, rand, autn, xres, kasmes) ]
+
+// satellite compromise (physical capture etc.): the full on-board state for
+// this UE leaks -- the stored AV, including XRES, and the anchor KASME*
+rule Reveal_Sat:
+  [ !MMENT_St($SAT, imsi, rand, autn, xres, kasmes) ]
+  --[ RevealSat($SAT) ]->
+  [ Out(<rand, autn, xres, kasmes>) ]
+
+/* ---------- service-link phase: AKA + NAS SMC terminated on board ---------- */
+
+rule UE_Attach:
+  [ !Ltk($UE, ~imsi, ~k) ]
+  --[ UEAttach($UE, ~imsi) ]->
+  [ Out(<'attach', ~imsi>), UE_St1($UE, ~imsi, ~k) ]
+
+// MME-NT challenges the UE, announcing its satellite identity
+rule MMENT_Chal:
+  [ !MMENT_St($SAT, imsi, rand, autn, xres, kasmes) ]
+  -->
+  [ Out(<'authreq', $SAT, rand, autn>) ]
+
+rule UE_AuthResp:
+  let autn   = mac(~k, rand)
+      kasme  = kdf(~k, rand)
+      kasmes = kdf(kasme, sat)
+  in
+  [ UE_St1($UE, ~imsi, ~k), In(<'authreq', sat, rand, autn>) ]
+  --[ FreshChal($UE, rand)
+    , UEDerived($UE, rand, kasmes)
+    , Running($UE, 'nt', kasmes) ]->
+  [ Out(<'authresp', f2(~k, rand)>), UE_St2($UE, ~imsi, kasmes, sat) ]
+
+// RES verification. In TS 33.401 / TS 24.301 terms this is the point where
+// the authentication procedure completes successfully at the network and a
+// PARTIAL native security context (KASME* + eKSI, not yet taken into use)
+// exists on board. CommitEarly marks the MME-NT relying on that partial
+// context as "shared with this UE". Agreement on it is FALSIFIED: the
+// announced SAT identity is not authenticated and the UE may have derived
+// KASME* for a different satellite. Only the NAS SMC round trip (below), which
+// takes the context into use, confirms the key.
+rule MMENT_Verify:
+  [ !MMENT_St($SAT, imsi, rand, autn, xres, kasmes), In(<'authresp', xres>) ]
+  --[ NTAccept($SAT, imsi, kasmes)
+    , NTAccepted($SAT, rand, kasmes)
+    , OnceNT($SAT, rand)
+    , CommitEarly($SAT, 'nt', kasmes)
+    , Running($SAT, 'ue', kasmes) ]->
+  [ Out(<'smc', mac(kasmes, 'smc')>), MMENT_St2($SAT, imsi, kasmes) ]
+
+rule UE_SMC:
+  [ UE_St2($UE, ~imsi, kasmes, sat), In(<'smc', m>) ]
+  --[ Eq(m, mac(kasmes, 'smc'))
+    , UEDone($UE, ~imsi, kasmes)
+    , SecretUE(sat, kasmes)
+    , Running($UE, 'nt', kasmes)
+    , Commit($UE, 'ue', kasmes) ]->
+  [ Out(<'smcc', mac(kasmes, 'smcc')>) ]
+
+// NAS Security Mode Complete: only now does the MME-NT commit (Sol #36 st.12)
+rule MMENT_Done:
+  [ MMENT_St2($SAT, imsi, kasmes), In(<'smcc', m>) ]
+  --[ Eq(m, mac(kasmes, 'smcc'))
+    , SecretNT($SAT, kasmes)
+    , Commit($SAT, 'nt', kasmes) ]->
+  [ ]
+
+restriction Eq: "All a b #i. Eq(a,b)@i ==> a = b"
+
+restriction SQN_freshness:
+  "All u r #i #j. FreshChal(u,r)@i & FreshChal(u,r)@j ==> #i = #j"
+
+// MME-NT processes each AV once (standard AV single-use)
+restriction AV_single_use:
+  "All s r #i #j. OnceNT(s,r)@i & OnceNT(s,r)@j ==> #i = #j"
+
+/* ---------- lemmas ---------- */
+
+lemma sanity_full_run: exists-trace
+  "Ex ue imsi k #i. UEDone(ue, imsi, k)@i
+     & not (Ex s #j. RevealSat(s)@j) & not (Ex s #j. FeederRead(s)@j)
+     & not (Ex s #j. FeederWrite(s)@j) & not (Ex s #j. FeederDrop(s)@j)"
+
+/* ----- independent of the link ----- */
+
+lemma ltk_safe_any_feeder:
+  "not (Ex ue imsi k #r #j. UEHasK(ue, imsi, k)@r & K(k)@j)"
+
+lemma ground_anchor_safe_any_feeder:
+  "All ka #i. GroundAnchor(ka)@i & not (Ex s #r. RevealSat(s)@r)
+    ==> not (Ex #j. K(ka)@j)"
+
+lemma ue_key_secret_if_unread:
+  "All s k #i. SecretUE(s, k)@i
+     & not (Ex #r. FeederRead(s)@r) & not (Ex s2 #r. RevealSat(s2)@r)
+    ==> not (Ex #j. K(k)@j)"
+
+/* ----- confidentiality ----- */
+
+lemma conf_baseline_secrecy:
+  "All s k #i. SecretNT(s, k)@i
+     & not (Ex s2 #r. FeederRead(s2)@r) & not (Ex s2 #r. FeederWrite(s2)@r)
+     & not (Ex s2 #r. RevealSat(s2)@r)
+    ==> not (Ex #j. K(k)@j)"
+
+// FALSIFIED: with integrity intact, reading alone exposes the session anchor
+lemma conf_loss_breaks_session_secrecy:
+  "All s k #i. SecretNT(s, k)@i
+     & not (Ex s2 #r. FeederWrite(s2)@r) & not (Ex s2 #r. RevealSat(s2)@r)
+    ==> not (Ex #j. K(k)@j)"
+
+// verified: the damage of a read stays with the satellite whose delivery it was
+lemma conf_loss_contained_per_sat:
+  "All s k #i. SecretNT(s, k)@i
+     & not (Ex #r. FeederRead(s)@r)
+     & not (Ex s2 #r. FeederWrite(s2)@r) & not (Ex s2 #r. RevealSat(s2)@r)
+    ==> not (Ex #j. K(k)@j)"
+
+// FALSIFIED: knowing KASME* and the AV, the attacker completes NAS SMC with
+// the UE in place of the MME-NT
+lemma conf_loss_breaks_ue_side_agreement:
+  "All a k #i. Commit(a, 'ue', k)@i
+     & not (Ex s2 #r. FeederWrite(s2)@r) & not (Ex s2 #r. RevealSat(s2)@r)
+    ==> (Ex b #j. Running(b, 'ue', k)@j & #j < #i)"
+
+// FALSIFIED: knowing XRES and KASME*, the attacker also answers the challenge
+// and completes NAS SMC towards the MME-NT in place of the UE
+lemma conf_loss_breaks_net_side_agreement:
+  "All a k #i. Commit(a, 'nt', k)@i
+     & not (Ex s2 #r. FeederWrite(s2)@r) & not (Ex s2 #r. RevealSat(s2)@r)
+    ==> (Ex b #j. Running(b, 'nt', k)@j & #j < #i)"
+
+/* ----- integrity ----- */
+
+lemma int_baseline_agreement_ue_to_nt:
+  "All a k #i. Commit(a, 'nt', k)@i
+     & not (Ex s2 #r. FeederRead(s2)@r) & not (Ex s2 #r. FeederWrite(s2)@r)
+     & not (Ex s2 #r. RevealSat(s2)@r)
+    ==> (Ex b #j. Running(b, 'nt', k)@j & #j < #i)"
+
+// FALSIFIED: with confidentiality intact, a forged delivery alone lets the
+// attacker be accepted by the MME-NT as a subscriber of its choice
+lemma int_loss_breaks_net_side_agreement:
+  "All a k #i. Commit(a, 'nt', k)@i
+     & not (Ex s2 #r. FeederRead(s2)@r) & not (Ex s2 #r. RevealSat(s2)@r)
+    ==> (Ex b #j. Running(b, 'nt', k)@j & #j < #i)"
+
+// verified: forged deliveries never make a UE accept -- the UE's key depends
+// on K, which no delivery carries
+lemma int_loss_ue_side_agreement_holds:
+  "All a k #i. Commit(a, 'ue', k)@i
+     & not (Ex s2 #r. FeederRead(s2)@r) & not (Ex s2 #r. RevealSat(s2)@r)
+    ==> (Ex b #j. Running(b, 'ue', k)@j & #j < #i
+         & not (Ex a2 #i2. Commit(a2, 'ue', k)@i2 & not (#i2 = #i)))"
+
+lemma int_loss_ue_key_secret:
+  "All s k #i. SecretUE(s, k)@i
+     & not (Ex s2 #r. FeederRead(s2)@r) & not (Ex s2 #r. RevealSat(s2)@r)
+    ==> not (Ex #j. K(k)@j)"
+
+/* ----- availability ----- */
+
+// verified: on-board authentication is impossible without a delivery -- the
+// link's availability is a liveness dependency, not a safety one
+lemma avail_onboard_auth_needs_delivery:
+  "All s imsi k #i. NTAccept(s, imsi, k)@i
+    ==> (Ex #j. Delivered(s, imsi, k)@j & #j < #i)"
+
+// verified (exists-trace): a discarded delivery leaves a UE that has attached
+// without any on-board context to authenticate it against
+lemma avail_drop_blocks_session: exists-trace
+  "Ex ue imsi hn s ks #a #p #d. UEAttach(ue, imsi)@a
+     & Provisioned(hn, s, imsi, ks)@p & FeederDrop(s)@d
+     & not (Ex s2 k #x. NTAccept(s2, imsi, k)@x)"
+
+end

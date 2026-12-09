@@ -1,0 +1,23 @@
+summary of summaries:
+
+analyzed: C_split_mme_feeder.spthy
+
+  processing time: 4.23s
+  
+  sanity_full_run (exists-trace): verified (8 steps)
+  ltk_safe_any_feeder (all-traces): verified (2 steps)
+  ground_anchor_safe_any_feeder (all-traces): verified (5 steps)
+  ue_key_secret_if_unread (all-traces): verified (37 steps)
+  conf_baseline_secrecy (all-traces): verified (25 steps)
+  conf_loss_breaks_session_secrecy (all-traces): falsified - found trace (7 steps)
+  conf_loss_contained_per_sat (all-traces): verified (25 steps)
+  conf_loss_breaks_ue_side_agreement (all-traces): falsified - found trace (9 steps)
+  conf_loss_breaks_net_side_agreement (all-traces): falsified - found trace (8 steps)
+  int_baseline_agreement_ue_to_nt (all-traces): verified (19 steps)
+  int_loss_breaks_net_side_agreement (all-traces): falsified - found trace (5 steps)
+  int_loss_ue_side_agreement_holds (all-traces): verified (28 steps)
+  int_loss_ue_key_secret (all-traces): verified (31 steps)
+  avail_onboard_auth_needs_delivery (all-traces): verified (4 steps)
+  avail_drop_blocks_session (exists-trace): verified (6 steps)
+
+==============================================================================

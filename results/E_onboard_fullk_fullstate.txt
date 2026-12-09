@@ -1,0 +1,14 @@
+summary of summaries:
+
+analyzed: E_onboard_fullk_fullstate.spthy
+
+  processing time: 1.05s
+  
+  sanity_full_run (exists-trace): verified (8 steps)
+  session_only_contained (all-traces): verified (15 steps)
+  session_only_ltk_safe (all-traces): verified (3 steps)
+  ltk_secrecy_under_creds (all-traces): falsified - found trace (3 steps)
+  creds_cross_sat_contained (all-traces): falsified - found trace (11 steps)
+  agreement_ue_to_net_other_sat (all-traces): falsified - found trace (11 steps)
+
+==============================================================================

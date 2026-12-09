@@ -1,0 +1,167 @@
+/*
+ * Model D -- Full core ON BOARD with IOPS-style key separation
+ * (TR 33.700-29 Solutions #2, #3; clause 7.1 conclusion: IOPS-based keying,
+ *  TS 33.401 Annex F, "can be used to limit the impact of exposing the
+ *  long-term key in the HSS in the satellite").
+ *
+ * The on-board HSS/AuC holds only a DERIVED key K_nsat = KDF(MK, nsat) per
+ * subscriber, where MK is the master key on the USIM and nsat the satellite
+ * (local PLMN) identity. The USIM derives the same K_nsat from the broadcast
+ * cell identity (ECI/NCGI) and runs nominal AKA against the on-board core --
+ * single satellite pass, no feeder link needed for authentication.
+ *
+ * Threat model: Reveal_Sat leaks a satellite's entire per-subscriber key store
+ * (K_nsat), reflecting capture/compromise of an orbiting node. This is the
+ * CREDENTIAL state; the split into credential and active-session compromise
+ * is analysed in D_onboard_iops_fullstate.spthy. Provisioning of the store is
+ * assumed confidential and authentic (NDS/IP); subscribers are honest.
+ *
+ * Results:
+ *   sanity_full_run          : verified (single-pass completion)
+ *   session_key_secrecy      : verified (uncompromised satellite)
+ *   agreement_ue_to_net      : verified
+ *   agreement_net_to_ue      : verified
+ *   mk_never_known           : verified -- MK never exposed (KDF one-way)
+ *   cross_sat_secrecy_under_compromise : verified -- other satellites' sessions safe
+ *   compromised_sat_sessions : FALSIFIED -- sessions on the captured satellite
+ *                              are exposed (scoped damage, cf. Sol #3 m-value
+ *                              key deprecation which bounds this window)
+ *   res_time_agreement       : verified -- the context held once RES verifies
+ *                              (before NAS SMC) is already agreed with the UE:
+ *                              the satellite identity enters K_nsat, under
+ *                              which AUTN is computed (contrast: Model C)
+ *   imsi_confidentiality     : FALSIFIED -- identifier sent in clear
+ *                              (identifier secrecy only, not unlinkability)
+ */
+
+theory D_onboard_iops
+begin
+
+functions: kdf/2, mac/2, f2/2
+
+/* ---------- provisioning ---------- */
+
+// Subscriber with master key MK; home operator derives K_nsat for satellite
+// $SAT and provisions it into that satellite's on-board HSS.
+rule Register_UE:
+  [ Fr(~mk), Fr(~imsi) ]
+  --[ OnlyOnceUE($UE), UEHasMK($UE, ~imsi, ~mk) ]->
+  [ !Msk($UE, ~imsi, ~mk), !HomeOp($HN, ~imsi, ~mk) ]
+
+restriction OnlyOnceUE:
+  "All x #i #j. OnlyOnceUE(x)@i & OnlyOnceUE(x)@j ==> #i = #j"
+
+rule Provision_Sat:
+  let knsat = kdf(~mk, $SAT) in
+  [ !HomeOp($HN, ~imsi, ~mk) ]
+  --[ SatProvisioned($SAT, ~imsi) ]->
+  [ !SatHSS($SAT, ~imsi, knsat) ]
+
+// capture of a satellite: its entire derived key store leaks
+rule Reveal_Sat:
+  [ !SatHSS($SAT, ~imsi, knsat) ]
+  --[ RevealSat($SAT) ]->
+  [ Out(knsat) ]
+
+/* ---------- single-pass AKA against the on-board core ---------- */
+
+// UE reads the satellite identity from SIB broadcast, derives K_nsat, attaches
+rule UE_Attach:
+  [ !Msk($UE, ~imsi, ~mk) ]
+  --[ UEAttach($UE, ~imsi) ]->
+  [ Out(<'attach', ~imsi>), UE_St1($UE, ~imsi, ~mk) ]
+
+rule Sat_Chal:
+  [ !SatHSS($SAT, ~imsi, knsat), In(<'attach', ~imsi>), Fr(~rand) ]
+  --[ SatChal($SAT, ~imsi, ~rand) ]->
+  [ Out(<'authreq', $SAT, ~rand, mac(knsat, ~rand)>)
+  , Sat_St1($SAT, ~imsi, knsat, ~rand) ]
+
+rule UE_AuthResp:
+  let knsat = kdf(~mk, sat)
+      autn  = mac(knsat, rand)
+      kses  = kdf(knsat, rand)
+  in
+  [ UE_St1($UE, ~imsi, ~mk), In(<'authreq', sat, rand, autn>) ]
+  --[ FreshChal($UE, rand)
+    , Running($UE, 'net', kses) ]->
+  [ Out(<'authresp', f2(knsat, rand)>), UE_St2($UE, ~imsi, kses, sat) ]
+
+rule Sat_Verify:
+  let kses = kdf(knsat, ~rand) in
+  [ Sat_St1($SAT, ~imsi, knsat, ~rand), In(<'authresp', res>) ]
+  --[ Eq(res, f2(knsat, ~rand))
+    , SatAccept($SAT, ~imsi, kses)
+    , CommitEarly($SAT, 'net', kses)   // RES verified: partial context on board
+    , Running($SAT, 'ue', kses) ]->
+  [ Out(<'smc', mac(kses, 'smc')>), Sat_St2($SAT, ~imsi, kses) ]
+
+rule UE_SMC:
+  [ UE_St2($UE, ~imsi, kses, sat), In(<'smc', m>) ]
+  --[ Eq(m, mac(kses, 'smc'))
+    , UEDone($UE, ~imsi, kses)
+    , SecretUE(sat, kses)
+    , Running($UE, 'net2', kses)
+    , Commit($UE, 'ue', kses) ]->
+  [ Out(<'smcc', mac(kses, 'smcc')>) ]
+
+rule Sat_Done:
+  [ Sat_St2($SAT, ~imsi, kses), In(<'smcc', m>) ]
+  --[ Eq(m, mac(kses, 'smcc'))
+    , SecretNT($SAT, kses)
+    , Commit($SAT, 'net', kses) ]->
+  [ ]
+
+restriction Eq: "All a b #i. Eq(a,b)@i ==> a = b"
+
+restriction SQN_freshness:
+  "All u r #i #j. FreshChal(u,r)@i & FreshChal(u,r)@j ==> #i = #j"
+
+/* ---------- lemmas ---------- */
+
+lemma sanity_full_run: exists-trace
+  "Ex ue imsi k #i. UEDone(ue, imsi, k)@i & not (Ex s #j. RevealSat(s)@j)"
+
+lemma session_key_secrecy:
+  "All s k #i. SecretNT(s, k)@i & not (Ex #r. RevealSat(s)@r)
+    ==> not (Ex #j. K(k)@j)"
+
+lemma agreement_ue_to_net:
+  "All a k #i. Commit(a, 'net', k)@i & not (Ex s #r. RevealSat(s)@r)
+    ==> (Ex b #j. Running(b, 'net2', k)@j & #j < #i
+         & not (Ex a2 #i2. Commit(a2, 'net', k)@i2 & not (#i2 = #i)))"
+
+lemma agreement_net_to_ue:
+  "All a k #i. Commit(a, 'ue', k)@i & not (Ex s #r. RevealSat(s)@r)
+    ==> (Ex b #j. Running(b, 'ue', k)@j & #j < #i
+         & not (Ex a2 #i2. Commit(a2, 'ue', k)@i2 & not (#i2 = #i)))"
+
+// The master key never leaves the USIM/home operator, even when satellites
+// are captured: K_nsat = KDF(MK, nsat) is one-way (IOPS design goal)
+lemma mk_never_known:
+  "not (Ex ue imsi mk #r #j. UEHasMK(ue, imsi, mk)@r & K(mk)@j)"
+
+// Sessions with satellites OTHER than the compromised one remain secret
+lemma cross_sat_secrecy_under_compromise:
+  "All s2 k #i. SecretNT(s2, k)@i
+     & (All s #r. RevealSat(s)@r ==> not (s = s2))
+    ==> not (Ex #j. K(k)@j)"
+
+// Sessions on the captured satellite are exposed -- expected, scoped damage
+lemma compromised_sat_sessions:
+  "All s k #i. SecretNT(s, k)@i ==> not (Ex #j. K(k)@j)"
+
+// verified: unlike in Model C, the context the satellite holds once RES
+// verifies (before NAS SMC) is already agreed with the UE --
+// the announced satellite identity enters K_nsat, and AUTN is
+// computed under K_nsat, so a substituted identity fails the UE's AUTN check.
+lemma res_time_agreement:
+  "All a k #i. CommitEarly(a, 'net', k)@i & not (Ex s #r. RevealSat(s)@r)
+    ==> (Ex b #j. Running(b, 'net', k)@j & #j < #i)"
+
+// FALSIFIED: the permanent identifier travels in clear (identifier secrecy
+// only; unlinkability would need an equivalence-based analysis)
+lemma imsi_confidentiality:
+  "All ue imsi #i. UEAttach(ue, imsi)@i ==> not (Ex #j. K(imsi)@j)"
+
+end

@@ -1,0 +1,253 @@
+/*
+ * Model B -- TOKEN-ASSISTED onboard authorization for S&F
+ * (TR 33.700-29 Solutions #10/#11 (UE authentication token) and #14
+ *  (one-time password for uplink NAS in S&F); SA2 counterpart:
+ *  TR 23.700-29 Solution #17 "token-assisted attach").
+ * Solution numbers here and in all sibling models refer to TR 33.700-29
+ * (SA3) unless explicitly prefixed "TR 23.700-29".
+ *
+ * The home network provisions the UE with security tokens and the satellite
+ * with a token-validation key kv (over the NDS/IP feeder link). The satellite
+ * validates a token BEFORE storing/forwarding an uplink message; full AKA
+ * still terminates at the ground HSS (as in Model A). The token is an
+ * authorization gate for the satellite's S&F buffer, mitigating the
+ * storage-exhaustion DoS of KI#1.
+ *
+ * We model a GRADIENT of three token constructions and check, for each,
+ * whether every message the satellite stores was authorized by the token
+ * owner (the paper's storage-authorization property), plus replay resistance
+ * and the effect of satellite compromise (Reveal of kv):
+ *
+ *   static:  tok = mac(kv, imsi)                    -- replayable, unbound
+ *   counter: tok = mac(kv, <imsi, ctr>)             -- one-time but unbound
+ *   bound:   tok = mac(kv, <imsi, ctr, msg>)        -- one-time, payload-bound
+ *
+ *  results:
+ *   sanity_* (3x)                  : verified (each variant can run)
+ *   storage_auth_static            : FALSIFIED -- token replay with attacker
+ *                                    payload (hypothesis: "token replay or
+ *                                    misuse ... if not strictly bound to
+ *                                    freshness")
+ *   storage_auth_counter           : FALSIFIED -- one-time-ness does not help:
+ *                                    payload substitution in flight
+ *   storage_auth_bound             : verified
+ *   inj_storage_auth_bound         : verified (with satellite replay window)
+ *   aka_secrecy_under_tok_reveal   : verified -- compromising the satellite's
+ *                                    validation key kv does NOT endanger the
+ *                                    long-term key or AKA session keys
+ *                                    (hypothesis: "no long-term secrets at
+ *                                    risk"); damage is authorization only
+ *   storage_auth_bound_under_reveal: FALSIFIED -- with kv revealed, attacker
+ *                                    forges tokens: the DoS gate collapses
+ *                                    (but nothing more)
+ *   sanity_ground_aka              : verified
+ *   aka_secrecy_ue_under_tok_reveal: verified
+ *   ground_agreement_ue_to_net     : verified -- ground AKA agreement holds
+ *   ground_agreement_net_to_ue     : verified    next to the token gate, even
+ *                                    with k_v revealed
+ *   imsi_confidentiality           : FALSIFIED -- identifier sent in clear
+ *
+ * Adversary: Dolev-Yao on the service link, plus Reveal_TokKey. All
+ * subscribers are honest; k_v is modelled as shared between the satellite
+ * and the token issuer/UE side, which is sound against outsiders only. The
+ * malicious-subscriber case is treated in B_token_insider.spthy.
+ */
+
+theory B_token_assisted
+begin
+
+functions: kdf/2, mac/2, f2/2
+
+/* ---------- provisioning ---------- */
+
+rule Register_UE:
+  [ Fr(~k), Fr(~imsi) ]
+  --[ OnlyOnceUE($UE) ]->
+  [ !Ltk($UE, ~imsi, ~k), !HSS($HN, ~imsi, ~k) ]
+
+restriction OnlyOnceUE:
+  "All x #i #j. OnlyOnceUE(x)@i & OnlyOnceUE(x)@j ==> #i = #j"
+
+// HN provisions the satellite's token-validation key over the feeder link
+rule Provision_TokKey:
+  [ Fr(~kv) ]
+  --[ OnlyOnceSat($SAT) ]->
+  [ !TokKey($HN, $SAT, ~kv) ]
+
+restriction OnlyOnceSat:
+  "All x #i #j. OnlyOnceSat(x)@i & OnlyOnceSat(x)@j ==> #i = #j"
+
+// satellite compromise: the validation key leaks (NOT any subscriber key)
+rule Reveal_TokKey:
+  [ !TokKey($HN, $SAT, ~kv) ]
+  --[ RevealTok($SAT) ]->
+  [ Out(~kv) ]
+
+/* ---------- variant 1: static token ---------- */
+
+rule UE_Send_Static:
+  let tok = mac(~kv, ~imsi) in
+  [ !Ltk($UE, ~imsi, ~k), !TokKey($HN, $SAT, ~kv), Fr(~msg) ]
+  --[ Sent_S($SAT, ~imsi, ~msg) ]->
+  [ Out(<'sf_s', ~imsi, ~msg, tok>) ]
+
+rule Sat_Store_Static:
+  [ !TokKey($HN, $SAT, ~kv), In(<'sf_s', imsi, msg, tok>) ]
+  --[ Eq(tok, mac(~kv, imsi))
+    , Stored_S($SAT, imsi, msg) ]->
+  [ ]
+
+/* ---------- variant 2: one-time counter token (payload-unbound) ---------- */
+
+rule UE_Send_Counter:
+  let tok = mac(~kv, <~imsi, ~ctr>) in
+  [ !Ltk($UE, ~imsi, ~k), !TokKey($HN, $SAT, ~kv), Fr(~ctr), Fr(~msg) ]
+  --[ Sent_C($SAT, ~imsi, ~msg) ]->
+  [ Out(<'sf_c', ~imsi, ~ctr, ~msg, tok>) ]
+
+rule Sat_Store_Counter:
+  [ !TokKey($HN, $SAT, ~kv), In(<'sf_c', imsi, ctr, msg, tok>) ]
+  --[ Eq(tok, mac(~kv, <imsi, ctr>))
+    , UsedCtr($SAT, ctr)
+    , Stored_C($SAT, imsi, msg) ]->
+  [ ]
+
+/* ---------- variant 3: one-time, payload-bound token ---------- */
+
+rule UE_Send_Bound:
+  let tok = mac(~kv, <~imsi, ~ctr, ~msg>) in
+  [ !Ltk($UE, ~imsi, ~k), !TokKey($HN, $SAT, ~kv), Fr(~ctr), Fr(~msg) ]
+  --[ Sent_B($SAT, ~imsi, ~msg) ]->
+  [ Out(<'sf_b', ~imsi, ~ctr, ~msg, tok>) ]
+
+rule Sat_Store_Bound:
+  [ !TokKey($HN, $SAT, ~kv), In(<'sf_b', imsi, ctr, msg, tok>) ]
+  --[ Eq(tok, mac(~kv, <imsi, ctr, msg>))
+    , UsedCtr($SAT, ctr)
+    , Stored_B($SAT, imsi, msg) ]->
+  [ ]
+
+// the satellite's replay window: each counter accepted at most once
+restriction Ctr_once:
+  "All s c #i #j. UsedCtr(s,c)@i & UsedCtr(s,c)@j ==> #i = #j"
+
+/* ---------- ground AKA (as Model A) ----------
+ * The token gate runs ALONGSIDE ordinary ground-terminated AKA. The rules
+ * below are those of A_ground_aka.spthy, including the Running/Commit
+ * actions, so that the agreement properties of Scenario A can be re-checked
+ * here in the presence of the token mechanism and of a token-key reveal
+ * (revision: shepherd item 7 / review B, W5).
+ */
+
+rule MME_GetAV:
+  [ In(<'attach', imsi>), !HSS($HN, imsi, k), Fr(~rand) ]
+  -->
+  [ Out(<'authreq', ~rand, mac(k, ~rand)>), MME_St1($HN, imsi, k, ~rand) ]
+
+rule UE_Attach:
+  [ !Ltk($UE, ~imsi, ~k) ]
+  --[ UEAttach($UE, ~imsi) ]->
+  [ Out(<'attach', ~imsi>), UE_St1($UE, ~imsi, ~k) ]
+
+rule UE_AuthResp:
+  let autn  = mac(~k, rand)
+      kasme = kdf(~k, rand)
+  in
+  [ UE_St1($UE, ~imsi, ~k), In(<'authreq', rand, autn>) ]
+  --[ FreshChal($UE, rand)
+    , SecretUE(kasme)
+    , Running($UE, 'net', kasme) ]->
+  [ Out(<'authresp', f2(~k, rand)>), UE_St2($UE, ~imsi, kasme) ]
+
+rule MME_Verify:
+  let kasme = kdf(k, ~rand) in
+  [ MME_St1($HN, imsi, k, ~rand), In(<'authresp', f2(k, ~rand)>) ]
+  --[ Secret(kasme)
+    , Commit($HN, 'net', kasme)
+    , Running($HN, 'ue', kasme) ]->
+  [ Out(<'smc', mac(kasme, 'smc')>) ]
+
+rule UE_SMC:
+  [ UE_St2($UE, ~imsi, kasme), In(<'smc', m>) ]
+  --[ Eq(m, mac(kasme, 'smc'))
+    , UEDone($UE, ~imsi, kasme)
+    , Commit($UE, 'ue', kasme) ]->
+  [ ]
+
+restriction Eq: "All a b #i. Eq(a,b)@i ==> a = b"
+
+restriction SQN_freshness:
+  "All u r #i #j. FreshChal(u,r)@i & FreshChal(u,r)@j ==> #i = #j"
+
+/* ---------- lemmas ---------- */
+
+lemma sanity_static: exists-trace
+  "Ex s i m #j. Stored_S(s,i,m)@j & not (Ex s2 #r. RevealTok(s2)@r)"
+lemma sanity_counter: exists-trace
+  "Ex s i m #j. Stored_C(s,i,m)@j & not (Ex s2 #r. RevealTok(s2)@r)"
+lemma sanity_bound: exists-trace
+  "Ex s i m #j. Stored_B(s,i,m)@j & not (Ex s2 #r. RevealTok(s2)@r)"
+
+// FALSIFIED: static token is replayable with an attacker-chosen payload
+lemma storage_auth_static:
+  "All s i m #j. Stored_S(s,i,m)@j & not (Ex s2 #r. RevealTok(s2)@r)
+    ==> (Ex #a. Sent_S(s,i,m)@a & #a < #j)"
+
+// FALSIFIED: one-time-ness alone does not bind the payload -- substitution
+lemma storage_auth_counter:
+  "All s i m #j. Stored_C(s,i,m)@j & not (Ex s2 #r. RevealTok(s2)@r)
+    ==> (Ex #a. Sent_C(s,i,m)@a & #a < #j)"
+
+// verified: payload-bound one-time token
+lemma storage_auth_bound:
+  "All s i m #j. Stored_B(s,i,m)@j & not (Ex s2 #r. RevealTok(s2)@r)
+    ==> (Ex #a. Sent_B(s,i,m)@a & #a < #j)"
+
+// verified: and injectively so (no double-storing of one authorization)
+lemma inj_storage_auth_bound:
+  "All s i m #j. Stored_B(s,i,m)@j & not (Ex s2 #r. RevealTok(s2)@r)
+    ==> (Ex #a. Sent_B(s,i,m)@a & #a < #j
+         & not (Ex s3 i3 #j2. Stored_B(s3,i3,m)@j2 & not (#j2 = #j)))"
+
+// verified: compromising the satellite's token key does not endanger AKA --
+// long-term keys and session keys live only on the ground / USIM
+lemma aka_secrecy_under_tok_reveal:
+  "All ks #i. Secret(ks)@i ==> not (Ex #j. K(ks)@j)"
+
+// FALSIFIED (expected): with kv revealed the authorization gate collapses --
+// the attacker forges tokens and fills the S&F buffer (DoS returns, only)
+lemma storage_auth_bound_under_reveal:
+  "All s i m #j. Stored_B(s,i,m)@j
+    ==> (Ex #a. Sent_B(s,i,m)@a & #a < #j)"
+
+/* ---------- ground-AKA properties re-checked next to the token gate ----------
+ * (revision: these replace the former "n/a" entries for Scenario B.)
+ * None of them is conditioned on the absence of RevealTok: they hold even
+ * when the satellite's token-validation key k_v is known to the attacker.
+ */
+
+lemma sanity_ground_aka: exists-trace
+  "Ex ue imsi k #i. UEDone(ue, imsi, k)@i"
+
+// verified: the UE's view of the session anchor stays secret
+lemma aka_secrecy_ue_under_tok_reveal:
+  "All ks #i. SecretUE(ks)@i ==> not (Ex #j. K(ks)@j)"
+
+// verified: injective agreement, network on UE (as agreement_ue_to_net in A)
+lemma ground_agreement_ue_to_net:
+  "All a k #i. Commit(a, 'net', k)@i
+    ==> (Ex b #j. Running(b, 'net', k)@j & #j < #i
+         & not (Ex a2 #i2. Commit(a2, 'net', k)@i2 & not (#i2 = #i)))"
+
+// verified: injective agreement, UE on network (as agreement_net_to_ue in A)
+lemma ground_agreement_net_to_ue:
+  "All a k #i. Commit(a, 'ue', k)@i
+    ==> (Ex b #j. Running(b, 'ue', k)@j & #j < #i
+         & not (Ex a2 #i2. Commit(a2, 'ue', k)@i2 & not (#i2 = #i)))"
+
+// FALSIFIED: the permanent identifier travels in clear (identifier secrecy
+// only; unlinkability would need an equivalence-based analysis)
+lemma imsi_confidentiality:
+  "All ue imsi #i. UEAttach(ue, imsi)@i ==> not (Ex #j. K(imsi)@j)"
+
+end
